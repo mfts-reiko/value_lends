@@ -24,7 +24,9 @@ REPORTS = (
     ("cashflow", "report_cashflow.py"),
     ("company_profile", "report_company_profile.py"),
     ("income_statement", "report_income_statement.py"),
+    ("optionals", "report_yfinance_optionals.py"),
 )
+REPORT_TIMEOUT_SECONDS = 120
 
 
 def database_url() -> str:
@@ -80,21 +82,33 @@ def create_reports(
             f"{safe_component(ticker)}_{safe_component(company_name or ticker)}_"
             f"{run_id:06d}_{report_kind}.md"
         )
-        result = subprocess.run(
-            [
-                sys.executable,
-                str(PROJECT_ROOT / "scripts" / script_name),
-                ticker,
-                "--run-id",
-                str(run_id),
-                "--output",
-                str(output),
-            ],
-            cwd=PROJECT_ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        command = [
+            sys.executable,
+            str(PROJECT_ROOT / "scripts" / script_name),
+            ticker,
+            "--run-id",
+            str(run_id),
+            "--output",
+            str(output),
+        ]
+        try:
+            result = subprocess.run(
+                command,
+                cwd=PROJECT_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=REPORT_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            failures.append(
+                f"{report_kind}: timed out after {REPORT_TIMEOUT_SECONDS} seconds; "
+                "the child process was terminated"
+            )
+            continue
+        except OSError as error:
+            failures.append(f"{report_kind}: could not start report process: {error}")
+            continue
         if result.returncode:
             detail = (result.stderr or result.stdout).strip()
             failures.append(f"{report_kind}: {detail or f'exit {result.returncode}'}")
@@ -103,7 +117,7 @@ def create_reports(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Create four Yahoo Finance reports for every ticker in the asset CSV files."
+        description="Create five Yahoo Finance reports for every ticker in the asset CSV files."
     )
     parser.add_argument(
         "--output-dir",

@@ -41,6 +41,19 @@ DATASET_LABELS = {
     "insider_purchases": "インサイダー売買集計",
     "insider_roster_holders": "役員・関係者保有情報",
     "news": "ニュース",
+    "earnings_estimate": "アナリスト決算予想",
+    "revenue_estimate": "アナリスト売上予想",
+    "eps_trend": "1株当たり利益予想の推移",
+    "eps_revisions": "1株当たり利益予想の修正",
+    "growth_estimates": "成長率予想",
+    "earnings_history": "過去の決算実績と予想",
+    "earnings_dates": "決算発表予定日",
+    "quarterly_earnings": "四半期決算情報",
+    "upgrades_downgrades": "アナリスト評価の変更",
+    "recommendations_summary": "アナリスト評価の集計",
+    "options": "オプション満期日",
+    "option_chain": "オプション・チェーン",
+    "sustainability": "サステナビリティ情報",
 }
 
 FIELD_LABELS = {
@@ -452,9 +465,6 @@ def main() -> int:
         with psycopg.connect(database_url(), connect_timeout=10) as conn:
             conn.execute("SET TRANSACTION READ ONLY")
             rows = fetch_tasks(conn, args.ticker, args.run_id)
-        if not rows:
-            print(f"取得履歴がありません: ticker={args.ticker}", file=sys.stderr)
-            return 1
 
         report = build_report(args.ticker, rows)
         output = Path(args.output).expanduser() if args.output else default_output_path(args.ticker, args.run_id)

@@ -9,6 +9,7 @@ from scripts.fetch_yfinance import (
     ADVISORY_LOCK,
     acquire_advisory_lock,
     dataset_getters as existing_dataset_getters,
+    optional_dataset_getters,
     supported_datasets,
 )
 from scripts.fetch_yfinance_optionals import (
@@ -38,15 +39,16 @@ class OptionalYfinanceDatasetsTests(unittest.TestCase):
         self.assertEqual(conn.queries, [("SELECT pg_try_advisory_lock(%s, %s)", ADVISORY_LOCK)])
         self.assertEqual(conn.commits, 1)
 
-    def test_optional_datasets_are_not_in_the_existing_getter_set(self) -> None:
+    def test_optional_datasets_are_in_the_primary_getter_set(self) -> None:
         self.assertEqual(len(OPTIONAL_DATASETS), 13)
-        self.assertFalse(set(OPTIONAL_DATASETS) & set(existing_dataset_getters(30)))
+        self.assertTrue(set(OPTIONAL_DATASETS) <= set(existing_dataset_getters(30)))
+        self.assertEqual(set(dataset_getters()), set(optional_dataset_getters()))
         self.assertEqual(
             supported_datasets(
                 ["info", *OPTIONAL_DATASETS],
                 existing_dataset_getters(30),
             ),
-            ["info"],
+            ["info", *OPTIONAL_DATASETS],
         )
 
     def test_option_chain_collects_each_expiration(self) -> None:

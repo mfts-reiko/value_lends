@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import logging
 import math
@@ -100,6 +101,182 @@ def cagr(values: list[tuple[pd.Timestamp, float]], years: int) -> float | None:
     if start_value <= 0 or end_value <= 0 or elapsed_years <= 0:
         return None
     return (end_value / start_value) ** (1 / elapsed_years) - 1
+
+
+def latest_fetch_run_id(tickers: list[str] | None = None) -> int | None:
+    raw_dir = DATA_DIR / "raw" / "yfinance"
+    runs: list[tuple[int, Path]] = []
+    for path in raw_dir.glob("run-*"):
+        match = re.fullmatch(r"run-(\d+)", path.name)
+        if path.is_dir() and match:
+            runs.append((int(match.group(1)), path))
+    if not runs:
+        return None
+    if tickers is None:
+        return max(run_id for run_id, _ in runs)
+
+    estimate_datasets = (
+        "eps_revisions.parquet",
+        "earnings_estimate.parquet",
+        "revenue_estimate.parquet",
+        "growth_estimates.parquet",
+        "analyst_price_targets.json.gz",
+    )
+    run_coverage = [
+        (
+            sum(
+                (run_dir / re.sub(r"[^A-Za-z0-9_.-]", "_", ticker) / dataset).is_file()
+                for ticker in tickers
+                for dataset in estimate_datasets
+            ),
+            run_id,
+        )
+        for run_id, run_dir in runs
+    ]
+    coverage, run_id = max(run_coverage)
+    return run_id if coverage else None
+
+
+def load_fetch_artifact(run_id: int, ticker: str, dataset: str) -> Any:
+    safe_ticker = re.sub(r"[^A-Za-z0-9_.-]", "_", ticker)
+    ticker_dir = DATA_DIR / "raw" / "yfinance" / f"run-{run_id:06d}" / safe_ticker
+    parquet_path = ticker_dir / f"{dataset}.parquet"
+    json_path = ticker_dir / f"{dataset}.json.gz"
+    if parquet_path.is_file():
+        return pd.read_parquet(parquet_path)
+    if json_path.is_file():
+        with gzip.open(json_path, "rt", encoding="utf-8") as source:
+            return json.load(source)
+    return None
+
+
+def estimate_frame_rows(frame: Any) -> list[dict[str, Any]]:
+    if not isinstance(frame, pd.DataFrame) or frame.empty:
+        return []
+    if "period" not in {
+        str(column).strip().casefold() for column in frame.columns
+    }:
+        frame = frame.reset_index()
+    if not any(
+        str(column).strip().casefold() in {"period", "index"}
+        for column in frame.columns
+    ):
+        return []
+    return [
+        {
+            str(column).strip().casefold(): value
+            for column, value in record.items()
+        }
+        for record in frame.to_dict(orient="records")
+    ]
+
+
+def estimate_value(
+    frame: Any, period: str, field: str
+) -> float | None:
+    normalized_period = period.strip().casefold()
+    normalized_field = field.strip().casefold()
+    for row in estimate_frame_rows(frame):
+        if str(row.get("period", row.get("index", ""))).strip().casefold() == normalized_period:
+            value = finite_number(row.get(normalized_field))
+            if value is not None:
+                return value
+    return None
+
+
+def analyst_estimate_metrics(
+    datasets: dict[str, Any], current_price: float | None
+) -> dict[str, Any]:
+    revisions = estimate_frame_rows(datasets.get("eps_revisions"))
+    yearly_revisions = [
+        row
+        for row in revisions
+        if str(row.get("period", row.get("index", ""))).strip().casefold()
+        in {"0y", "+1y"}
+    ]
+
+    def revision_count(fields: tuple[str, ...]) -> float | None:
+        counts = [
+            number
+            for row in yearly_revisions
+            for field in fields
+            if (number := finite_number(row.get(field.casefold()))) is not None
+        ]
+        return sum(counts) if counts else None
+
+    up_30d = revision_count(("upLast30days",))
+    down_30d = revision_count(("downLast30days",))
+    up_7d = revision_count(("upLast7days",))
+    down_7d = revision_count(("downLast7Days",))
+    if up_30d is None or down_30d is None:
+        revision_direction = "判定不能"
+    elif up_30d > down_30d:
+        revision_direction = "上方修正優勢"
+    elif down_30d > up_30d:
+        revision_direction = "下方修正優勢"
+    else:
+        revision_direction = "修正なし" if up_30d == 0 else "上下同数"
+
+    earnings_estimate = datasets.get("earnings_estimate")
+    revenue_estimate = datasets.get("revenue_estimate")
+    growth_estimates = datasets.get("growth_estimates")
+    eps_growth_next_year = estimate_value(earnings_estimate, "+1y", "growth")
+    revenue_growth_next_year = estimate_value(revenue_estimate, "+1y", "growth")
+    long_term_growth = estimate_value(growth_estimates, "LTG", "stockTrend")
+
+    targets = datasets.get("analyst_price_targets")
+    if not isinstance(targets, dict):
+        targets = {}
+    target_mean = finite_number(targets.get("mean"))
+    target_median = finite_number(targets.get("median"))
+    target_current = finite_number(targets.get("current"))
+    target_upside = (
+        target_mean / current_price - 1
+        if target_mean is not None and current_price is not None and current_price > 0
+        else None
+    )
+    if target_upside is None:
+        valuation_assessment = "判定不能"
+    elif target_upside > 0:
+        valuation_assessment = "目標株価平均を下回る（参考）"
+    elif target_upside < 0:
+        valuation_assessment = "目標株価平均を上回る（参考）"
+    else:
+        valuation_assessment = "目標株価平均と同水準（参考）"
+
+    growth_outlook_value = (
+        long_term_growth
+        if long_term_growth is not None
+        else eps_growth_next_year
+    )
+    if growth_outlook_value is None:
+        growth_outlook = "判定不能"
+    elif growth_outlook_value > 0:
+        growth_outlook = "成長予想"
+    elif growth_outlook_value < 0:
+        growth_outlook = "減少予想"
+    else:
+        growth_outlook = "横ばい予想"
+
+    return {
+        "eps_revisions_up_30d": up_30d,
+        "eps_revisions_down_30d": down_30d,
+        "eps_revisions_up_7d": up_7d,
+        "eps_revisions_down_7d": down_7d,
+        "eps_revision_direction": revision_direction,
+        "forecast_eps_growth_current_year": estimate_value(
+            earnings_estimate, "0y", "growth"
+        ),
+        "forecast_eps_growth_next_year": eps_growth_next_year,
+        "forecast_revenue_growth_next_year": revenue_growth_next_year,
+        "forecast_long_term_growth": long_term_growth,
+        "forecast_growth_outlook": growth_outlook,
+        "analyst_target_mean": target_mean,
+        "analyst_target_median": target_median,
+        "analyst_target_current_at_fetch": target_current,
+        "analyst_target_upside": target_upside,
+        "valuation_assessment": valuation_assessment,
+    }
 
 
 def price_metrics(history: pd.DataFrame, risk_free_rate: float) -> dict[str, float | None]:
@@ -266,6 +443,7 @@ def analyze_asset(
         "industry": "不明",
         "benchmark_ticker": args.benchmark,
         "analysis_years": args.years,
+        "forecast_data_run_id": getattr(args, "fetch_run_id", None),
         "analysis_as_of": datetime.now(timezone.utc).date().isoformat(),
         "fetch_status": "成功",
         "fetch_errors": "",
@@ -379,6 +557,7 @@ def analyze_asset(
         current_price = None
         errors.append(f"株価履歴: {type(error).__name__}: {error}")
         row.update(price_metrics(pd.DataFrame(), args.risk_free_rate))
+    row["current_price"] = current_price
 
     benchmark_metrics = price_metrics(benchmark_history, args.risk_free_rate)
     row["benchmark_annualized_return"] = benchmark_metrics["annualized_return"]
@@ -392,6 +571,35 @@ def analyze_asset(
         if stock_return is not None and market_return is not None
         else None
     )
+
+    estimate_datasets = (
+        "eps_revisions",
+        "earnings_estimate",
+        "revenue_estimate",
+        "growth_estimates",
+        "analyst_price_targets",
+    )
+    estimate_values: dict[str, Any] = {}
+    loaded_estimate_datasets = 0
+    run_id = getattr(args, "fetch_run_id", None)
+    if run_id is not None:
+        for dataset in estimate_datasets:
+            try:
+                data = load_fetch_artifact(run_id, ticker, dataset)
+                if data is not None:
+                    estimate_values[dataset] = data
+                    loaded_estimate_datasets += 1
+            except Exception as error:
+                errors.append(
+                    f"{dataset}: 保存済み予想データを読み込めません "
+                    f"({type(error).__name__}: {error})"
+                )
+    row["forecast_data_status"] = (
+        "取得済み"
+        if loaded_estimate_datasets == len(estimate_datasets)
+        else ("一部取得" if loaded_estimate_datasets else "未取得")
+    )
+    row.update(analyst_estimate_metrics(estimate_values, current_price))
 
     try:
         dividends = company.dividends
@@ -433,6 +641,21 @@ def passes_filters(row: dict[str, Any], args: argparse.Namespace) -> bool | None
         ("free_cash_flow_cagr", args.min_free_cash_flow_cagr, "min"),
         ("sharpe_ratio", args.min_sharpe, "min"),
         ("max_drawdown", args.max_drawdown, "drawdown"),
+        (
+            "forecast_eps_growth_next_year",
+            getattr(args, "min_forecast_eps_growth", None),
+            "min",
+        ),
+        (
+            "forecast_revenue_growth_next_year",
+            getattr(args, "min_forecast_revenue_growth", None),
+            "min",
+        ),
+        (
+            "analyst_target_upside",
+            getattr(args, "min_analyst_target_upside", None),
+            "min",
+        ),
     ):
         if threshold is None:
             continue
@@ -443,6 +666,8 @@ def passes_filters(row: dict[str, Any], args: argparse.Namespace) -> bool | None
             checks.append(value >= threshold)
         else:
             checks.append(value >= threshold)
+    if getattr(args, "require_upward_eps_revisions", False):
+        checks.append(row.get("eps_revision_direction") == "上方修正優勢")
     return all(checks) if checks else None
 
 
@@ -535,6 +760,7 @@ REPORT_SECTIONS = (
         "株価・リスク調整リターン",
         (
             "analysis_years",
+            "current_price",
             "annualized_return",
             "annualized_volatility",
             "sharpe_ratio",
@@ -546,6 +772,28 @@ REPORT_SECTIONS = (
             "market_excess_return",
             "price_as_of",
             "benchmark_as_of",
+        ),
+    ),
+    (
+        "予想・評価",
+        (
+            "forecast_data_status",
+            "forecast_data_run_id",
+            "eps_revisions_up_30d",
+            "eps_revisions_down_30d",
+            "eps_revisions_up_7d",
+            "eps_revisions_down_7d",
+            "eps_revision_direction",
+            "forecast_eps_growth_current_year",
+            "forecast_eps_growth_next_year",
+            "forecast_revenue_growth_next_year",
+            "forecast_long_term_growth",
+            "forecast_growth_outlook",
+            "analyst_target_mean",
+            "analyst_target_median",
+            "analyst_target_current_at_fetch",
+            "analyst_target_upside",
+            "valuation_assessment",
         ),
     ),
     (
@@ -622,8 +870,26 @@ REPORT_LABELS = {
     "score_data_status": "スコア用データ状態",
     "score_metric_count": "スコア計算可能な指標数",
     "sector_rank": "セクタ内順位",
+    "current_price": "現在株価",
     "fetch_status": "データ取得状態",
     "fetch_errors": "取得・分析時の注意事項",
+    "forecast_data_status": "予想データ取得状態",
+    "forecast_data_run_id": "予想データ取得Run",
+    "eps_revisions_up_30d": "EPS上方修正件数（30日、当年・翌年）",
+    "eps_revisions_down_30d": "EPS下方修正件数（30日、当年・翌年）",
+    "eps_revisions_up_7d": "EPS上方修正件数（7日、当年・翌年）",
+    "eps_revisions_down_7d": "EPS下方修正件数（7日、当年・翌年）",
+    "eps_revision_direction": "EPS予想修正の方向（30日）",
+    "forecast_eps_growth_current_year": "予想EPS成長率（当年）",
+    "forecast_eps_growth_next_year": "予想EPS成長率（翌年）",
+    "forecast_revenue_growth_next_year": "予想売上成長率（翌年）",
+    "forecast_long_term_growth": "長期成長予想",
+    "forecast_growth_outlook": "成長見込みの方向",
+    "analyst_target_mean": "アナリスト目標株価平均",
+    "analyst_target_median": "アナリスト目標株価中央値",
+    "analyst_target_current_at_fetch": "目標株価取得時の株価",
+    "analyst_target_upside": "目標株価平均に対する上昇余地",
+    "valuation_assessment": "目標株価との比較（参考）",
     "financial_data_as_of": "財務データ基準日",
     "analysis_as_of": "分析実行日",
 }
@@ -661,6 +927,8 @@ def render_ticker_report(row: dict[str, Any]) -> str:
             "- `—` はデータ未取得または計算不能を表し、0を意味しません。",
             "- 配当上昇余地は過去データと財務状態に基づく参考評価であり、将来予測ではありません。",
             "- 市場超過リターンは企業の年率リターンから市場指数の年率リターンを差し引いた値です。",
+            "- 予想成長率・EPS修正件数は取得Runに保存されたアナリスト予想であり、将来の業績を保証しません。",
+            "- 目標株価に対する上昇余地はアナリスト目標株価平均と現在株価の比較で、企業価値に基づく割安判定ではありません。",
             "",
         )
     )
@@ -687,6 +955,9 @@ def build_sector_summary(frame: pd.DataFrame) -> pd.DataFrame:
         "revenue_cagr",
         "sharpe_ratio",
         "market_excess_return",
+        "forecast_eps_growth_next_year",
+        "forecast_revenue_growth_next_year",
+        "analyst_target_upside",
     )
     for field in summary_numeric_fields:
         if field not in frame:
@@ -702,6 +973,9 @@ def build_sector_summary(frame: pd.DataFrame) -> pd.DataFrame:
             average_revenue_cagr=("revenue_cagr", "mean"),
             average_sharpe_ratio=("sharpe_ratio", "mean"),
             average_market_excess_return=("market_excess_return", "mean"),
+            average_forecast_eps_growth_next_year=("forecast_eps_growth_next_year", "mean"),
+            average_forecast_revenue_growth_next_year=("forecast_revenue_growth_next_year", "mean"),
+            average_analyst_target_upside=("analyst_target_upside", "mean"),
             data_issue_count=("fetch_status", lambda values: int(values.ne("成功").sum())),
         )
         .reset_index()
@@ -780,6 +1054,31 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--min-revenue-cagr", type=float, help="売上高CAGRの最低値")
     parser.add_argument("--min-operating-income-cagr", type=float, help="営業利益CAGRの最低値")
     parser.add_argument("--min-free-cash-flow-cagr", type=float, help="FCF CAGRの最低値")
+    parser.add_argument(
+        "--min-forecast-eps-growth",
+        type=float,
+        help="アナリスト予想の翌年EPS成長率の最低値（小数）",
+    )
+    parser.add_argument(
+        "--min-forecast-revenue-growth",
+        type=float,
+        help="アナリスト予想の翌年売上成長率の最低値（小数）",
+    )
+    parser.add_argument(
+        "--min-analyst-target-upside",
+        type=float,
+        help="現在株価に対するアナリスト目標株価平均の上昇余地の最低値（小数）",
+    )
+    parser.add_argument(
+        "--require-upward-eps-revisions",
+        action="store_true",
+        help="当年・翌年の直近30日EPS予想修正が上方優勢の銘柄に絞る",
+    )
+    parser.add_argument(
+        "--fetch-run-id",
+        type=int,
+        help="予想・目標株価データを読み込むfetch run（既定: 保存済みの最新run）",
+    )
     parser.add_argument("--min-sharpe", type=float, help="Sharpe比の最低値")
     parser.add_argument(
         "--max-drawdown",
@@ -791,6 +1090,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--years と --growth-years は1以上で指定してください")
     if args.pause_seconds < 0 or (args.limit is not None and args.limit < 1):
         parser.error("--pause-seconds は0以上、--limit は1以上で指定してください")
+    if args.fetch_run_id is not None and args.fetch_run_id < 1:
+        parser.error("--fetch-run-id は1以上で指定してください")
     if args.risk_free_rate <= -1:
         parser.error("--risk-free-rate は -1 より大きい値を指定してください")
     return args
@@ -803,6 +1104,14 @@ def main() -> int:
         assets = load_assets()
         if args.limit is not None:
             assets = assets[: args.limit]
+        if args.fetch_run_id is None:
+            args.fetch_run_id = latest_fetch_run_id(
+                [asset["ticker"] for asset in assets]
+            )
+        if args.fetch_run_id is None:
+            logging.warning("対象銘柄の保存済み予想データがなく、予想データは未取得として扱います")
+        else:
+            logging.info("アナリスト予想データfetch run=%s", args.fetch_run_id)
         logging.info("銘柄数=%s, benchmark=%s", len(assets), args.benchmark)
         benchmark_history = fetch_market_history(args.benchmark, args.years)
         if benchmark_history.empty:
@@ -810,7 +1119,7 @@ def main() -> int:
 
         output_dir = args.output_dir or (
             PROJECT_ROOT
-            / "report"
+            / "reports"
             / "fundamental_analysis"
             / datetime.now().strftime("%Y%m%d_%H%M%S")
         )

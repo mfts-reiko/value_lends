@@ -4,14 +4,17 @@ import unittest
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pandas as pd
 
 from scripts.analyze_fundamentals import (
     add_sector_scores,
+    analyst_estimate_metrics,
     build_sector_summary,
     cagr,
     dividend_metrics,
+    latest_fetch_run_id,
     passes_filters,
     price_metrics,
     save_ticker_report,
@@ -37,6 +40,98 @@ class FundamentalAnalysisTests(unittest.TestCase):
             (pd.Timestamp("2024-12-31"), 10.0),
         ]
         self.assertIsNone(cagr(values, 3))
+
+    def test_analyst_estimates_report_revisions_growth_and_target_upside(self) -> None:
+        datasets = {
+            "eps_revisions": pd.DataFrame(
+                {
+                    "upLast30days": [2, 1],
+                    "downLast30days": [0, 1],
+                    "upLast7days": [1, 0],
+                    "downLast7Days": [0, 1],
+                },
+                index=pd.Index(["0y", "+1y"], name="period"),
+            ),
+            "earnings_estimate": pd.DataFrame(
+                {"growth": [0.08, 0.12]},
+                index=pd.Index(["0y", "+1y"], name="period"),
+            ),
+            "revenue_estimate": pd.DataFrame(
+                {"growth": [0.06]},
+                index=pd.Index(["+1y"], name="period"),
+            ),
+            "growth_estimates": pd.DataFrame(
+                {"stockTrend": [0.1]},
+                index=pd.Index(["LTG"], name="period"),
+            ),
+            "analyst_price_targets": {"current": 98, "mean": 120, "median": 115},
+        }
+
+        metrics = analyst_estimate_metrics(datasets, current_price=100)
+
+        self.assertEqual(metrics["eps_revisions_up_30d"], 3)
+        self.assertEqual(metrics["eps_revisions_down_30d"], 1)
+        self.assertEqual(metrics["eps_revision_direction"], "上方修正優勢")
+        self.assertAlmostEqual(metrics["forecast_eps_growth_next_year"], 0.12)
+        self.assertAlmostEqual(metrics["forecast_revenue_growth_next_year"], 0.06)
+        self.assertAlmostEqual(metrics["forecast_long_term_growth"], 0.1)
+        self.assertEqual(metrics["forecast_growth_outlook"], "成長予想")
+        self.assertAlmostEqual(metrics["analyst_target_upside"], 0.2)
+        self.assertEqual(metrics["valuation_assessment"], "目標株価平均を下回る（参考）")
+
+    def test_analyst_target_assessment_is_unknown_without_comparable_prices(self) -> None:
+        metrics = analyst_estimate_metrics({}, current_price=None)
+
+        self.assertEqual(metrics["eps_revision_direction"], "判定不能")
+        self.assertEqual(metrics["forecast_growth_outlook"], "判定不能")
+        self.assertEqual(metrics["valuation_assessment"], "判定不能")
+        self.assertIsNone(metrics["analyst_target_upside"])
+
+    def test_latest_fetch_run_prefers_best_coverage_for_requested_tickers(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            data_dir = Path(temporary_directory) / "data"
+            for run_id, datasets in (
+                (3, ("eps_revisions.parquet", "earnings_estimate.parquet")),
+                (4, ("analyst_price_targets.json.gz",)),
+            ):
+                ticker_dir = (
+                    data_dir / "raw" / "yfinance" / f"run-{run_id:06d}" / "1301.T"
+                )
+                ticker_dir.mkdir(parents=True)
+                for dataset in datasets:
+                    (ticker_dir / dataset).touch()
+
+            with patch("scripts.analyze_fundamentals.DATA_DIR", data_dir):
+                selected_run = latest_fetch_run_id(["1301.T"])
+
+        self.assertEqual(selected_run, 3)
+
+    def test_forecast_filters_require_the_requested_growth_and_revision(self) -> None:
+        args = SimpleNamespace(
+            min_operating_margin=None,
+            min_net_margin=None,
+            min_roe=None,
+            min_roa=None,
+            min_revenue_cagr=None,
+            min_operating_income_cagr=None,
+            min_free_cash_flow_cagr=None,
+            min_sharpe=None,
+            max_drawdown=None,
+            min_forecast_eps_growth=0.1,
+            min_forecast_revenue_growth=0.05,
+            min_analyst_target_upside=0.15,
+            require_upward_eps_revisions=True,
+        )
+        row = {
+            "forecast_eps_growth_next_year": 0.12,
+            "forecast_revenue_growth_next_year": 0.06,
+            "analyst_target_upside": 0.2,
+            "eps_revision_direction": "上方修正優勢",
+        }
+
+        self.assertTrue(passes_filters(row, args))
+        row["eps_revision_direction"] = "下方修正優勢"
+        self.assertFalse(passes_filters(row, args))
 
     def test_price_metrics_calculates_max_drawdown(self) -> None:
         history = pd.DataFrame(

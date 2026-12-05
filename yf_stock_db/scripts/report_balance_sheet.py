@@ -391,6 +391,8 @@ def build_report(
         "- 以下の区分は読みやすさのための表示グループであり、日本の開示書類上の正式分類ではありません。",
         "",
     ]
+    if not periods:
+        report.extend(["保存済みの貸借対照表データはありません。", ""])
     report.extend(render_balance_chart(values, periods))
     report.extend([
         "## 主要合計",
@@ -456,17 +458,8 @@ def main() -> int:
             conn.execute("SET TRANSACTION READ ONLY")
             tasks = fetch_balance_sheet_tasks(conn, args.ticker, args.run_id)
             company_name = fetch_company_name(conn, args.ticker, args.run_id)
-        if not tasks:
-            print(f"貸借対照表の取得記録がありません: {args.ticker}", file=sys.stderr)
-            return 1
 
         values, period_sources, item_order, errors = collect_periods(tasks, args.ticker)
-        if not period_sources:
-            print("保存済みの貸借対照表データがありません。", file=sys.stderr)
-            for error in errors:
-                print(f"- {error}", file=sys.stderr)
-            return 1
-
         report = build_report(
             args.ticker, company_name, tasks, values, period_sources, item_order, errors
         )
@@ -483,6 +476,10 @@ def main() -> int:
         temporary.replace(output)
         print(f"貸借対照表レポートを作成しました: {output}")
         print(f"期末日数: {len(period_sources)}; 項目数: {len(item_order)}")
+        if not period_sources:
+            print("保存済みの貸借対照表データはありません。")
+            for error in errors:
+                print(f"- {error}", file=sys.stderr)
         return 0
     except (OSError, RuntimeError, psycopg.Error, ValueError) as error:
         print(f"Error: {error}", file=sys.stderr)

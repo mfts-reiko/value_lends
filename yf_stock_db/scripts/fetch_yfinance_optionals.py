@@ -5,7 +5,6 @@ import logging
 import os
 import sys
 import time
-from pathlib import Path
 from typing import Any, Callable
 
 import psycopg
@@ -15,63 +14,35 @@ from dotenv import load_dotenv
 if __package__:
     from .fetch_yfinance import (
         ADVISORY_LOCK,
+        OPTIONAL_DATASETS,
         PROJECT_ROOT,
         acquire_advisory_lock,
         artifact_path_for,
-        json_safe,
+        get_option_chain,
+        optional_dataset_getters,
         save_artifact,
         update_task,
     )
 else:
     from fetch_yfinance import (
         ADVISORY_LOCK,
+        OPTIONAL_DATASETS,
         PROJECT_ROOT,
         acquire_advisory_lock,
         artifact_path_for,
-        json_safe,
+        get_option_chain,
+        optional_dataset_getters,
         save_artifact,
         update_task,
     )
 
 
 DEFAULT_RUN_ID = 3
-OPTIONAL_DATASETS = (
-    "earnings_estimate",
-    "revenue_estimate",
-    "eps_trend",
-    "eps_revisions",
-    "growth_estimates",
-    "earnings_history",
-    "earnings_dates",
-    "quarterly_earnings",
-    "upgrades_downgrades",
-    "recommendations_summary",
-    "options",
-    "option_chain",
-    "sustainability",
-)
+__all__ = ["OPTIONAL_DATASETS", "dataset_getters", "get_option_chain"]
 
 
 def dataset_getters() -> dict[str, Callable[[yf.Ticker], Any]]:
-    getters = {
-        name: (lambda ticker, attribute=name: getattr(ticker, attribute))
-        for name in OPTIONAL_DATASETS
-        if name != "option_chain"
-    }
-    getters["option_chain"] = get_option_chain
-    return getters
-
-
-def get_option_chain(ticker: yf.Ticker) -> dict[str, Any]:
-    expirations = list(ticker.options)
-    chains: dict[str, dict[str, list[dict[str, Any]]]] = {}
-    for expiration in expirations:
-        chain = ticker.option_chain(expiration)
-        chains[expiration] = {
-            "calls": chain.calls.to_dict(orient="records"),
-            "puts": chain.puts.to_dict(orient="records"),
-        }
-    return json_safe({"expirations": expirations, "chains": chains})
+    return optional_dataset_getters()
 
 
 def add_optional_tasks(conn: psycopg.Connection[Any], run_id: int) -> int:

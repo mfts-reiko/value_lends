@@ -31,14 +31,21 @@ ASSET_FILES = (
     ("tse_growth_assets.csv", "growth"),
     ("tse_prime_assets.csv", "prime"),
     ("tse_standard_assets.csv", "standard"),
-    ("tse_growth2_assets.csv", "growth"),
-    ("tse_prime2_assets.csv", "prime"),
-    ("tse_standard2_assets.csv", "standard"),
 )
-SUPPLEMENTAL_ASSET_FILES = (
-    ("tse_growth2_assets.csv", "growth"),
-    ("tse_prime2_assets.csv", "prime"),
-    ("tse_standard2_assets.csv", "standard"),
+OPTIONAL_DATASETS = (
+    "earnings_estimate",
+    "revenue_estimate",
+    "eps_trend",
+    "eps_revisions",
+    "growth_estimates",
+    "earnings_history",
+    "earnings_dates",
+    "quarterly_earnings",
+    "upgrades_downgrades",
+    "recommendations_summary",
+    "options",
+    "option_chain",
+    "sustainability",
 )
 
 
@@ -46,8 +53,30 @@ def _attribute(name: str) -> Callable[[yf.Ticker], Any]:
     return lambda ticker: getattr(ticker, name)
 
 
+def optional_dataset_getters() -> dict[str, Callable[[yf.Ticker], Any]]:
+    getters = {
+        name: (lambda ticker, attribute=name: getattr(ticker, attribute))
+        for name in OPTIONAL_DATASETS
+        if name != "option_chain"
+    }
+    getters["option_chain"] = get_option_chain
+    return getters
+
+
+def get_option_chain(ticker: yf.Ticker) -> dict[str, Any]:
+    expirations = list(ticker.options)
+    chains: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for expiration in expirations:
+        chain = ticker.option_chain(expiration)
+        chains[expiration] = {
+            "calls": chain.calls.to_dict(orient="records"),
+            "puts": chain.puts.to_dict(orient="records"),
+        }
+    return json_safe({"expirations": expirations, "chains": chains})
+
+
 def dataset_getters(timeout: float) -> dict[str, Callable[[yf.Ticker], Any]]:
-    return {
+    getters = {
         "info": _attribute("info"),
         "fast_info": lambda ticker: dict(ticker.fast_info),
         "history": lambda ticker: ticker.history(
@@ -73,6 +102,8 @@ def dataset_getters(timeout: float) -> dict[str, Callable[[yf.Ticker], Any]]:
         "insider_roster_holders": _attribute("insider_roster_holders"),
         "news": _attribute("news"),
     }
+    getters.update(optional_dataset_getters())
+    return getters
 
 
 def supported_datasets(
@@ -467,7 +498,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-tasks",
         type=int,
-        default=100,
+        default=0,
         help="Maximum ticker/dataset requests per invocation; 0 means no limit (default: 100).",
     )
     parser.add_argument(
@@ -481,11 +512,6 @@ def parse_args() -> argparse.Namespace:
         "--new-run",
         action="store_true",
         help="Start a new full run instead of resuming the latest incomplete run.",
-    )
-    parser.add_argument(
-        "--supplement-only",
-        action="store_true",
-        help="Use only the three supplemental *2 asset CSV files for a new run.",
     )
     args = parser.parse_args()
     if args.max_tasks < 0 or args.pause_seconds < 0 or args.timeout_seconds <= 0:
@@ -628,8 +654,7 @@ def main() -> int:
 
         selected_run = resumable_run(conn, args.new_run)
         if selected_run is None:
-            asset_files = SUPPLEMENTAL_ASSET_FILES if args.supplement_only else ASSET_FILES
-            members, manifest = load_asset_files(asset_files)
+            members, manifest = load_asset_files()
             archived_files = archive_asset_files(manifest)
             datasets = args.datasets or list(dataset_getters(args.timeout_seconds))
             run_id = create_run(conn, members, archived_files, datasets)

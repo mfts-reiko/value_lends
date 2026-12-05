@@ -314,17 +314,8 @@ def main() -> int:
             conn.execute("SET TRANSACTION READ ONLY")
             tasks = fetch_tasks(conn, args.ticker, args.run_id)
             company_name = fetch_company_name(conn, args.ticker, args.run_id)
-        if not tasks:
-            print(f"損益計算書の取得履歴がありません: {args.ticker}", file=sys.stderr)
-            return 1
 
         values, period_sources, item_order, errors = collect_data(tasks)
-        if not any(period_sources.values()):
-            print("保存済みの損益計算書データがありません。", file=sys.stderr)
-            for error in errors:
-                print(f"- {error}", file=sys.stderr)
-            return 1
-
         report = build_report(
             args.ticker, company_name, tasks, values, period_sources, item_order, errors
         )
@@ -340,6 +331,10 @@ def main() -> int:
         temporary.write_text(report, encoding="utf-8")
         temporary.replace(output)
         print(f"損益計算書レポートを作成しました: {output}")
+        if not any(period_sources.values()):
+            print("保存済みの損益計算書データはありません。")
+            for error in errors:
+                print(f"- {error}", file=sys.stderr)
         for dataset, periods in period_sources.items():
             print(f"{DATASETS[dataset]}: {len(periods)}期間")
         return 0

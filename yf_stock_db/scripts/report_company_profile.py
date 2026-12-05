@@ -612,9 +612,6 @@ def main() -> int:
             conn.execute("SET TRANSACTION READ ONLY")
             tasks = fetch_tasks(conn, args.ticker, args.run_id)
             company_name, market_segment = fetch_asset_info(conn, args.ticker, args.run_id)
-        if not tasks:
-            print(f"取得履歴がありません: {args.ticker}", file=sys.stderr)
-            return 1
         report = build_report(args.ticker, company_name, market_segment, tasks)
         safe_ticker = re.sub(r"[^A-Za-z0-9_.-]", "_", args.ticker)
         suffix = f"run-{args.run_id:06d}" if args.run_id else "latest"
